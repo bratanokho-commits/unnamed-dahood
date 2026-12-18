@@ -1,15 +1,25 @@
 -- =============================================================================
---  RAHED RAT  v4   |   Da Hood
+--  RAHED RAT  v5   |   Da Hood
 --  Luau / executor-side. No key, no webhook, no telemetry.
 --
---  Stealth model (what v3 got wrong and this fixes):
+--  Movement policy (this is what error 267 is about):
+--    the server measures displacement per frame against WalkSpeed and kicks on
+--    repeated violations. therefore v5 NEVER writes the character CFrame and
+--    never injects velocity unless "unsafe mode" is switched on:
+--      * WalkSpeed is capped at 22, JumpPower at 60
+--      * stomp fires the remote from where you stand, no teleport to the body
+--      * anti-stomp is a jump, not a teleport
+--      * anti-void teleport restored to last safe position: removed
+--      * fly / noclip / >22 speed live behind an explicit unsafe switch
+--    a watchdog watches for server corrections and drops the offending
+--    features before the flag count reaches the kick threshold.
+--
+--  Stealth model:
 --    * no instances created in Workspace or in characters (Highlight chams removed,
 --      replaced with Drawing primitives -- a client anti-cheat can scan children
 --      of characters and workspace, it cannot read the Drawing layer)
 --    * the GUI lives in CoreGui behind gethui with a neutral name
 --    * every remote send passes a leaky bucket -- no machine-gun FireServer
---    * movement values are clamped to plausible ranges unless "unsafe" is on
---    * stomp / void only fire inside ranges a human could reach, on a cooldown
 --    * shot timing is jittered, aim is humanized -- cadence checks see noise
 --    * a panic bind drops every dangerous flag in one press
 --
@@ -69,14 +79,15 @@ local F = {
     esp_tool = true, esp_chams = false, esp_fill = false, esp_max = 800,
     esp_tracer = false, esp_skeleton = false, watermark = true,
     -- movement
-    speed_enabled = false, speed_value = 26,
-    jump_enabled = false, jump_value = 50,
-    fly_enabled = false, fly_speed = 50,
+    speed_enabled = false, speed_value = 20,
+    jump_enabled = false, jump_value = 52,
+    fly_enabled = false, fly_speed = 45,
     noclip_enabled = false, stamina_enabled = false,
     -- protection
-    antivoid = true, antistomp = false,
+    antivoid = false, antistomp = false,
     -- stealth
-    safe_mode = true, jitter = true,
+    safe_mode = true, jitter = true, unsafe = false,
+    guard_enabled = true, guardState = "ok",
     -- misc
     fullbright = true, chat_spam = false, chat_text = "rahed rat",
     ignore_friends = true,
@@ -85,6 +96,9 @@ local F = {
 local PARTS = { "Head", "UpperTorso", "HumanoidRootPart", "LowerTorso" }
 local AIM_MODES = { "cursor", "distance", "health" }
 local RAGE_MODES = { "activate", "direct" }
+
+-- assigned once the UI exists; lets background systems repaint toggles
+local uiSync = function() end
 
 -- ---------------------------------------------------------------------------
 -- remote
@@ -126,18 +140,18 @@ local function jitter(base, spread)
 end
 
 local function clampSpeed(v)
-    if F.safe_mode then return math.min(v, 30) end
-    return v
+    if F.unsafe then return v end
+    return math.min(v, 22)
 end
 
 local function clampReach(v)
-    if F.safe_mode then return math.min(v, 22) end
-    return v
+    if F.unsafe then return v end
+    return math.min(v, 20)
 end
 
 local function clampStomp(v)
-    if F.safe_mode then return math.min(v, 14) end
-    return v
+    if F.unsafe then return v end
+    return math.min(v, 13)
 end
 
 -- ---------------------------------------------------------------------------
@@ -757,7 +771,7 @@ local function drawHUD()
         end
     end
     if dWater then
-        dWater.Text = ("rahed rat  v4   |   %s"):format(
+        dWater.Text = ("rahed rat  v5   |   %s"):format(
             F.silent_enabled and "silent" or (F.aim_enabled and "aimbot" or "idle"))
         dWater.Size = 12
         dWater.Outline = true
@@ -855,7 +869,7 @@ end)
 task.spawn(function()
     local lastStomp = 0
     while task.wait(0.15) do
-        if F.stomp_enabled and os.clock() - lastStomp > 0.8 then
+        if F.stomp_enabled and os.clock() - lastStomp > 0.9 then
             local c = myChar()
             local root = c and c:FindFirstChild("HumanoidRootPart")
             if root then
@@ -864,14 +878,13 @@ task.spawn(function()
                         local tc = charOf(plr)
                         if tc and isKO(tc) then
                             local lower = tc:FindFirstChild("LowerTorso") or tc:FindFirstChild("UpperTorso")
+                            -- no teleport: only fire when the body is already inside
+                            -- stomp range. server flags displacement, not the remote.
                             if lower and (lower.Position - root.Position).Magnitude <= clampStomp(F.stomp_range) then
-                                if not allowSend("stomp", 2) then break end
-                                local store = root.CFrame
-                                root.CFrame = CFrame.new(lower.Position + Vector3.new(0, 2.6, 0))
-                                pcall(function() MainEvent:FireServer("Stomp") end)
-                                task.wait(0.1)
-                                if root.Parent then root.CFrame = store end
-                                lastStomp = os.clock()
+                                if allowSend("stomp", 1) then
+                                    pcall(function() MainEvent:FireServer("Stomp") end)
+                                    lastStomp = os.clock()
+                                end
                                 break
                             end
                         end
@@ -923,15 +936,41 @@ end)
 local flyBV, flyBG
 local lastSafe
 
+local function dropDangerous(reason)
+    F.guardState = reason
+    local changed = false
+    for _, flag in ipairs({ "speed_enabled", "fly_enabled", "noclip_enabled" }) do
+        if F[flag] then F[flag] = false; changed = true end
+    end
+    if changed then
+        uiSync()
+        log("guard: %s -- speed/fly/noclip dropped", reason)
+    end
+end
+
 task.spawn(function()
     while task.wait(0.1) do
         local c = myChar()
         local hum = c and c:FindFirstChildOfClass("Humanoid")
         local root = c and c:FindFirstChild("HumanoidRootPart")
         if hum and root then
-            hum.WalkSpeed = F.speed_enabled and clampSpeed(F.speed_value) or 16
+            -- unsafe features are locked behind the explicit switch
+            if not F.unsafe then
+                F.fly_enabled = false
+                F.noclip_enabled = false
+            end
+
+            local wantSpeed = F.speed_enabled and clampSpeed(F.speed_value) or 16
+            if F.speed_enabled and F.guard_enabled then
+                -- the server fighting our WalkSpeed is the cheapest flag there is;
+                -- if the value keeps getting written back, stop asking for it
+                if hum.WalkSpeed < wantSpeed - 3 then
+                    dropDangerous("server clamped walkspeed")
+                end
+            end
+            hum.WalkSpeed = wantSpeed
             hum.UseJumpPower = true
-            hum.JumpPower = F.jump_enabled and F.jump_value or 50
+            hum.JumpPower = F.jump_enabled and math.min(F.jump_value, 60) or 50
 
             if F.noclip_enabled then
                 for _, p in ipairs(c:GetDescendants()) do
@@ -976,29 +1015,58 @@ task.spawn(function()
     end
 end)
 
+-- displacement watchdog: any frame where the character moves further than its
+-- own walkspeed can account for is the server correcting us. three of those in
+-- a row is what the kick message calls "repeated movement flags".
 task.spawn(function()
-    while task.wait(0.3) do
-        local root = myRoot()
-        if root then
-            if root.Position.Y > -20 then lastSafe = root.CFrame end
-            if F.antivoid and root.Position.Y < -80 and lastSafe then root.CFrame = lastSafe end
+    local lastPos, strikes, lastChar = nil, 0, nil
+    while task.wait(0.1) do
+        local c = myChar()
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        local root = c and c:FindFirstChild("HumanoidRootPart")
+        if root and hum then
+            if lastChar ~= c then
+                lastChar, lastPos, strikes = c, nil, 0
+            end
+            local pos = root.Position
+            if lastPos then
+                local allowed = math.max(hum.WalkSpeed, 16) * 0.1 * 2.2 + 6
+                local moved = (pos - lastPos).Magnitude
+                if moved > allowed then
+                    strikes += 1
+                    F.guardState = ("correction x%d"):format(strikes)
+                    if strikes >= 3 and F.guard_enabled then
+                        strikes = 0
+                        dropDangerous("movement corrected repeatedly")
+                    end
+                elseif strikes > 0 and moved < allowed * 0.5 then
+                    strikes -= 1
+                    if strikes == 0 then F.guardState = "ok" end
+                end
+            end
+            lastPos = pos
         end
     end
 end)
 
 task.spawn(function()
+    while task.wait(0.3) do
+        local root = myRoot()
+        if root and root.Position.Y > -20 then lastSafe = root.CFrame end
+    end
+end)
+
+-- anti-stomp without displacement: jump. a jump is input the server expects,
+-- a teleport is a flag.
+task.spawn(function()
     local last = 0
     while task.wait(0.2) do
-        if F.antistomp and os.clock() - last > 4 then
+        if F.antistomp and os.clock() - last > 2 then
             local c = myChar()
             local hum = c and c:FindFirstChildOfClass("Humanoid")
-            local root = c and c:FindFirstChild("HumanoidRootPart")
-            if hum and root and hum.Health > 0 and hum.Health <= 8 then
+            if hum and hum.Health > 0 and hum.Health <= 8 then
                 last = os.clock()
-                local store = root.CFrame
-                root.CFrame = store + Vector3.new(0, 6, 0)
-                task.wait(0.2)
-                if root.Parent then root.CFrame = store end
+                pcall(function() hum.Jump = true end)
             end
         end
     end
@@ -1120,7 +1188,7 @@ tVer.Font = Enum.Font.Code
 tVer.TextSize = 10
 tVer.TextColor3 = T.accent2
 tVer.TextXAlignment = Enum.TextXAlignment.Left
-tVer.Text = ("v4  |  %s"):format(IS_DAHOOD and "da hood" or ("place " .. PLACE))
+tVer.Text = ("v5  |  %s"):format(IS_DAHOOD and "da hood" or ("place " .. PLACE))
 tVer.Parent = header
 
 local statChip = Instance.new("TextLabel")
@@ -1566,6 +1634,8 @@ local function syncAll()
     for _, fn in ipairs(syncers) do pcall(fn) end
 end
 
+uiSync = syncAll
+
 local function setFlag(flag, value)
     F[flag] = value
     syncAll()
@@ -1707,8 +1777,8 @@ do
     toggle(c, "infinite stamina", "stamina_enabled")
 
     local c2 = card(p, "protection")
-    toggle(c2, "anti void", "antivoid")
-    toggle(c2, "anti stomp", "antistomp")
+    toggle(c2, "anti stomp (jump)", "antistomp")
+    toggle(c2, "movement guard", "guard_enabled")
 end
 
 do
@@ -1777,9 +1847,9 @@ end
 do
     local p = makePage("misc", 7)
     local c = card(p, "safety")
-    toggle(c, "safe mode (caps)", "safe_mode")
     toggle(c, "timing jitter", "jitter")
     toggle(c, "ignore friends", "ignore_friends")
+    toggle(c, "unsafe mode - can flag", "unsafe")
     button(c, "panic - disable all", function() panic() end)
 
     local c2 = card(p, "session")
@@ -1854,11 +1924,12 @@ task.spawn(function()
             "ammo " .. tostring(ammoOf(gun) or "-"),
             "tgt " .. (CACHE.target and CACHE.target.Name or "-"),
             string.format("%.0fpx", CACHE.px),
-            (F.safe_mode and "safe" or "unsafe"),
+            "guard " .. tostring(F.guardState),
+            (F.unsafe and "UNSAFE" or "safe"),
         }, "   |   ")
     end
 end)
 
 getgenv().rahed_rat = true
-log("v4 online | place=%d | gun=%s | hooks=%s", PLACE,
+log("v5 online | place=%d | gun=%s | hooks=%s", PLACE,
     getGun() and getGun().Name or "none", tostring(hookState.namecall))
